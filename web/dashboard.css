@@ -94,7 +94,7 @@
 
 .pr-main { min-height: 0; overflow-y: auto; padding: 14px 16px 24px; transition: opacity 0.15s; }
 .pr-main.pr-loading { opacity: 0.5; }
-.pr-run { display: flex; flex-direction: column; gap: 12px; max-width: 1600px; }
+.pr-run { display: flex; flex-direction: column; gap: 12px; }
 
 .pr-run-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .pr-run-title { margin: 0; font-size: 16px; font-weight: 600; }
