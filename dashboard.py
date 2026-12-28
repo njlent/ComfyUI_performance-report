@@ -15,6 +15,7 @@ from aiohttp import web
 import folder_paths
 import server
 import comfy.model_management as model_management
+from .agent_summary import describe_run
 
 try:
     import torch
@@ -49,6 +50,8 @@ GB = 1024 ** 3
 MB = 1024 ** 2
 SECTOR_SIZE = 32 * MB  # page size of comfy-aimdo
 RUNS_DIR = os.path.join(folder_paths.get_user_directory(), "performance-report", "runs")
+# The run that finished last as text. Comfy Agent looks for problems in ComfyUI's log, which points to this file.
+LATEST_SUMMARY = os.path.join(folder_paths.get_user_directory(), "performance-report", "latest-run.md")
 MAX_RUNS = 200
 SAMPLE_INTERVAL = 0.5
 # Every this many samples the interval grows by SAMPLE_INTERVAL so long runs stay small on disk
@@ -208,6 +211,9 @@ def finish_run(prompt_id, status):
     run["nodes"] = sorted(run["nodes"].values(), key=lambda node: node["start"])
     save_run(run)
     last_run_id = run["id"]
+    with open(LATEST_SUMMARY, "w", encoding="utf-8") as f:
+        f.write(summary_text(run))
+    print(f"[ExecutionTimeReporter] Where this run spent its time and memory: {LATEST_SUMMARY}")
 
 
 def read_gpu(device):
@@ -417,6 +423,16 @@ def load_run(run_id):
         return json.load(f)
 
 
+def summary_text(run):
+    earlier = (other for other in list_runs() if other["workflow_hash"] == run["workflow_hash"] and other["status"] == "success" and other["started_at"] < run["started_at"])
+    return describe_run(run, next(earlier, None))
+
+
+def load_summary(run_id):
+    run = load_run(run_id)
+    return summary_text(run) if run is not None else None
+
+
 def live_json():
     with lock:
         runs = []
@@ -462,3 +478,11 @@ async def get_run(request):
     if run is None:
         raise web.HTTPNotFound()
     return web.json_response(run)
+
+
+@routes.get("/performance-report/runs/{run_id}/summary")
+async def get_summary(request):
+    text = await asyncio.to_thread(load_summary, request.match_info["run_id"])
+    if text is None:
+        raise web.HTTPNotFound()
+    return web.Response(text=text)

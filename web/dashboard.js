@@ -9,6 +9,7 @@ const HISTORY_RUNS = 30;
 const MODEL_ROWS = 8;
 const DRAG_THRESHOLD = 5;     // pixels before a press on the timeline becomes a selection
 const MIN_ZOOM = 0.01;        // seconds
+const AGENT_REQUEST = "Find out what makes this ComfyUI workflow slow or uses a lot of memory, and suggest changes. These are the measurements of one run:";
 const HIDDEN_CHARTS_KEY = "performance-report.hidden-charts";
 
 // Kept between mounts so closing and reopening the panel keeps the selection
@@ -434,12 +435,48 @@ function card(title, subtitle, ...content) {
     content);
 }
 
+// ComfyUI has no extension API for its agent. This is the store behind the agent panel, null without a usable agent.
+function agentPanel() {
+  const panel = document.getElementById("vue-app")?.__vue_app__?.config.globalProperties.$pinia?._s.get("agentPanel");
+  return panel?.enabled && "pendingCloudHandoff" in panel ? panel : null;
+}
+
+// Puts the numbers of a run into the agent's message box, where the user can still change them before sending
+async function askAgent(run, button) {
+  const response = await api.fetchApi(`/performance-report/runs/${encodeURIComponent(run.id)}/summary`, { cache: "no-store" });
+  if (!response.ok) {
+    button.textContent = "No data for this run";
+    return;
+  }
+  const text = `${AGENT_REQUEST}\n\n${await response.text()}`;
+  const panel = agentPanel();
+  // Before the user agreed to the agent's terms only ComfyUI's own button may open it
+  if (panel && (panel.isVisible || panel.consentAccepted)) {
+    panel.view = { screen: "chat" };
+    if (!panel.isVisible) panel.open();
+    panel.pendingCloudHandoff = text;
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = panel ? "Copied, open the agent and paste it" : "Copied";
+  } catch {
+    button.textContent = "The browser blocked copying";
+  }
+}
+
+function agentButton(run) {
+  const title = agentPanel() ? "Put the numbers of this run into Comfy Agent's message box" : "Copy the numbers of this run as text for an AI assistant";
+  return h("button", { class: "pr-toggle pr-agent", title, onclick: (event) => askAgent(run, event.currentTarget) }, agentPanel() ? "Ask agent" : "Copy for AI");
+}
+
 function runHeader(run) {
   return h("div", { class: "pr-run-header" },
     h("h1", { class: "pr-run-title" }, run.status === "running" ? "Running now" : `Run at ${fmtClock(run.started_at)}`),
     h("span", { class: "pr-run-day" }, fmtDay(run.started_at)),
     h("span", { class: "pr-chip" }, statusIcon(run.status, 14), STATUS[run.status] ?? run.status),
     run.label && h("span", { class: "pr-chip", title: "First model the workflow loads" }, run.label),
+    run.status !== "running" && agentButton(run),
     h("span", { class: "pr-run-system" }, [run.gpu_name, run.comfyui_version && `ComfyUI ${run.comfyui_version}`, run.dynamic_vram && "Dynamic VRAM"].filter(Boolean).join(" · ")));
 }
 

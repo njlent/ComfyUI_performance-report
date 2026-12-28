@@ -31,6 +31,12 @@ The tab shows:
 
 The plugin keeps the last 200 runs in `ComfyUI/user/performance-report/runs/`, so they survive a restart.
 
+## Comfy Agent and other AI assistants
+
+Comfy Agent sees whether a job worked and how much memory is free, but not where a run spent its time and memory. Press "Ask agent" above a finished run to put a summary of it into the agent's message box: the slowest nodes, the models and how far they were offloaded, and what stands out. Nothing is sent until you send the message. Without Comfy Agent the button copies the same text, so you can paste it into any other assistant.
+
+The summary of the last run is also in `ComfyUI/user/performance-report/latest-run.md`, and ComfyUI's log points to it. An agent that can read files on your computer finds it there. It contains node titles and model file names, but no prompts or images.
+
 ## Text report
 
 Add the Execution Time Reporter node anywhere in a workflow. It needs no connections. When the workflow finishes, the report goes to `ComfyUI/output/reports/execution_report_YYYYMMDD-HHMMSS.txt`.
@@ -109,6 +115,7 @@ The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.c
 Files:
 - `monitoring.py` wraps ComfyUI's execution and writes the text report
 - `dashboard.py` records runs and serves them under `/api/performance-report/`
+- `agent_summary.py` describes a run as text for AI assistants
 - `nodes.py` defines the Execution Time Reporter node
 - `web/` holds the Performance tab and the toolbar button
 
