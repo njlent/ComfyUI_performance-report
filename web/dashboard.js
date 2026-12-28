@@ -512,6 +512,10 @@ function timeline(run, width) {
   const x = (t) => left + (t / duration) * plotWidth;
   const end = left + plotWidth;
 
+  // The first and last readings are held to the edges of the run, so the lines cover the same span as the nodes
+  const times = [0, ...samples.t, ...(live ? [] : [duration])];
+  const held = (values) => [values[0], ...values, ...(live ? [] : [values.at(-1)])];
+
   const stripTop = 22, stripHeight = 24;
   const memoryHeader = stripTop + stripHeight + 28, memoryTop = memoryHeader + 14, memoryHeight = 130;
   const loadHeader = memoryTop + memoryHeight + 30, loadTop = loadHeader + 14, loadHeight = 56;
@@ -557,11 +561,11 @@ function timeline(run, width) {
       svg.append(s("line", { class: "pr-limit-line", x1: left, x2: end, y1: y, y2: y }));
       svg.append(s("text", { class: "pr-axis-label", x: end, y: y - 5, "text-anchor": "end" }, `GPU memory ${fmtGB(run.vram_total_gb)}`));
     }
-    svg.append(s("path", { class: "pr-series-wash", d: areaPath(samples.t, samples.vram_used, x, yMemory, memoryTop + memoryHeight), fill: colors.gpu }));
-    svg.append(s("path", { class: "pr-series", d: seriesPath(samples.t, samples.vram_allocated, x, yMemory), stroke: colors.torch }));
-    svg.append(s("path", { class: "pr-series", d: seriesPath(samples.t, samples.vram_used, x, yMemory), stroke: colors.gpu }));
+    svg.append(s("path", { class: "pr-series-wash", d: areaPath(times, held(samples.vram_used), x, yMemory, memoryTop + memoryHeight), fill: colors.gpu }));
+    svg.append(s("path", { class: "pr-series", d: seriesPath(times, held(samples.vram_allocated), x, yMemory), stroke: colors.torch }));
+    svg.append(s("path", { class: "pr-series", d: seriesPath(times, held(samples.vram_used), x, yMemory), stroke: colors.gpu }));
   }
-  svg.append(s("path", { class: "pr-series", d: seriesPath(samples.t, samples.ram, x, yMemory), stroke: colors.cpu }));
+  svg.append(s("path", { class: "pr-series", d: seriesPath(times, held(samples.ram), x, yMemory), stroke: colors.cpu }));
 
   // Load chart
   const yLoad = (value) => loadTop + loadHeight - (value / 100) * loadHeight;
@@ -575,8 +579,8 @@ function timeline(run, width) {
     svg.append(s("line", { class: tick === 0 ? "pr-baseline" : "pr-gridline", x1: left, x2: end, y1: y, y2: y }));
     svg.append(s("text", { class: "pr-axis-label", x: left - 8, y: y + 4, "text-anchor": "end" }, String(tick)));
   }
-  if (hasGpu) svg.append(s("path", { class: "pr-series", d: seriesPath(samples.t, samples.gpu, x, yLoad), stroke: colors.gpu }));
-  svg.append(s("path", { class: "pr-series", d: seriesPath(samples.t, samples.cpu, x, yLoad), stroke: colors.cpu }));
+  if (hasGpu) svg.append(s("path", { class: "pr-series", d: seriesPath(times, held(samples.gpu), x, yLoad), stroke: colors.gpu }));
+  svg.append(s("path", { class: "pr-series", d: seriesPath(times, held(samples.cpu), x, yLoad), stroke: colors.cpu }));
 
   // Time axis
   const step = timeStep(duration, Math.max(2, Math.floor(plotWidth / 90)));

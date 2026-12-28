@@ -148,6 +148,7 @@ def finish_run(prompt_id, status):
 
 
 def sample(run, device):
+    t = round(time.time() - run["started_at"], 3)
     if device is not None:
         free, total = torch.cuda.mem_get_info(device)
         vram_used = round((total - free) / GB, 3)
@@ -160,7 +161,11 @@ def sample(run, device):
 
     with lock:
         samples = run["samples"]
-        samples["t"].append(round(time.time() - run["started_at"], 2))
+        if not samples["t"]:
+            cpu = None  # psutil measures between two calls, so the first one has no value yet
+        elif samples["cpu"][0] is None:
+            samples["cpu"][0] = cpu
+        samples["t"].append(t)
         samples["vram_used"].append(vram_used)
         samples["vram_allocated"].append(vram_allocated)
         samples["ram"].append(ram)
@@ -170,8 +175,6 @@ def sample(run, device):
 
 
 def run_sampler(run, stop, device):
-    psutil.cpu_percent(None)  # the first call only sets the baseline for the next one
-    stop.wait(0.1)
     count = sample(run, device)
     while not stop.wait(SAMPLE_INTERVAL * (1 + count // SAMPLES_PER_STEP)):
         count = sample(run, device)
