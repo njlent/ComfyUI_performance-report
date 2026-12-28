@@ -1,6 +1,6 @@
 """
 ComfyUI ExecutionTimeReporter Dashboard
-Records every run (node timings plus memory and CPU samples over time), keeps the
+Records every run (node timings plus memory, load and disk samples over time), keeps the
 latest runs on disk and serves them to the Performance tab in ComfyUI's bottom panel.
 """
 
@@ -14,6 +14,7 @@ import psutil
 from aiohttp import web
 import folder_paths
 import server
+import comfy.model_management as model_management
 
 try:
     import torch
@@ -27,7 +28,19 @@ try:
 except ImportError:
     get_progress_state = None
 
+# Newer ComfyUI versions, tells whether models are loaded with dynamic VRAM
+try:
+    import comfy.memory_management as memory_management
+except ImportError:
+    memory_management = None
+
+try:
+    from comfyui_version import __version__ as COMFYUI_VERSION
+except ImportError:
+    COMFYUI_VERSION = None
+
 GB = 1024 ** 3
+MB = 1024 ** 2
 RUNS_DIR = os.path.join(folder_paths.get_user_directory(), "performance-report", "runs")
 MAX_RUNS = 200
 SAMPLE_INTERVAL = 0.5
@@ -43,16 +56,34 @@ history = None  # {run_id: summary}, read from RUNS_DIR on first request
 process = psutil.Process()
 
 
-def gpu_utilization_available():
-    if not CUDA_AVAILABLE:
-        return False
+def works(read):
+    """Whether a reading is available here, the GPU ones need the optional nvidia-ml-py package (or amdsmi)"""
     try:
-        torch.cuda.utilization()
-    except Exception:  # needs the optional nvidia-ml-py package
+        return read() is not None
+    except Exception:
         return False
-    return True
 
-GPU_UTILIZATION = gpu_utilization_available()
+
+# The readings of the GPU as a whole, {name of the sample series: function}
+GPU_SENSORS = {name: read for name, read in {
+    "vram_used": lambda device: round(torch.cuda.device_memory_used(device) / GB, 3),
+    "gpu": lambda device: torch.cuda.utilization(device),
+    "gpu_temp": lambda device: torch.cuda.temperature(device),
+    "gpu_power": lambda device: round(torch.cuda.power_draw(device) / 1000, 1),  # mW
+}.items() if CUDA_AVAILABLE and works(lambda: read(torch.cuda.current_device()))}
+DISK_COUNTERS = works(psutil.disk_io_counters)
+# Measured between two samples, so the first sample of a run has no value of its own
+RATES = ("cpu", "disk_read", "disk_write")
+SERIES = ("vram_used", "vram_process", "gpu", "gpu_temp", "gpu_power", "ram", "ram_system") + RATES
+
+
+def cuda_used_gb(device):
+    free, total = torch.cuda.mem_get_info(device)
+    return (total - free) / GB
+
+
+# In use before ComfyUI loads anything. On Windows CUDA only counts this process plus a constant, elsewhere it counts all programs.
+VRAM_AT_START = cuda_used_gb(torch.cuda.current_device()) - torch.cuda.memory_reserved() / GB if CUDA_AVAILABLE else 0
 
 
 def model_label(prompt):
@@ -80,10 +111,13 @@ def start_run(prompt_id, prompt):
         "node_total": len(prompt),
         "vram_total_gb": torch.cuda.mem_get_info(device)[1] / GB if device is not None else None,
         "ram_total_gb": psutil.virtual_memory().total / GB,
-        "gpu_utilization": GPU_UTILIZATION,
+        "gpu_name": torch.cuda.get_device_name(device) if device is not None else None,
+        "dynamic_vram": getattr(memory_management, "aimdo_enabled", False),
+        "comfyui_version": COMFYUI_VERSION,
         "current_node": None,
         "nodes": {},
-        "samples": {"t": [], "vram_used": [], "vram_allocated": [], "ram": [], "cpu": [], "gpu": []},
+        "samples": {name: [] for name in ("t",) + SERIES},
+        "models": [],
     }
     with lock:
         live_runs[prompt_id] = run
@@ -94,18 +128,30 @@ def start_run(prompt_id, prompt):
     samplers[prompt_id] = (stop, thread)
 
 
+def disk_bytes():
+    """Bytes read from and written to all disks since the system started"""
+    if not DISK_COUNTERS:
+        return None
+    counters = psutil.disk_io_counters()
+    return counters.read_bytes, counters.write_bytes
+
+
 def node_started(prompt_id, unique_id, class_type, title, start_time):
+    disk = disk_bytes()
     with lock:
         run = live_runs.get(prompt_id)
         if run is not None:
-            run["current_node"] = {"id": unique_id, "class_type": class_type, "title": title, "start": round(start_time - run["started_at"], 3)}
+            run["current_node"] = {"id": unique_id, "class_type": class_type, "title": title, "start": round(start_time - run["started_at"], 3), "disk_start": disk and disk[0]}
 
 
 def node_finished(prompt_id, unique_id, class_type, title, entry):
+    disk = disk_bytes()
     with lock:
         run = live_runs.get(prompt_id)
         if run is None:
             return
+        current = run["current_node"]
+        disk_read = (disk[0] - current["disk_start"]) / GB if disk and current else None
         memory = entry["memory_stats"]
         vram_peak = (memory["peak_gpu"] or {}).get("peak_allocated_gb")
         node = run["nodes"].get(unique_id)
@@ -120,13 +166,14 @@ def node_finished(prompt_id, unique_id, class_type, title, entry):
                 "vram_peak_gb": vram_peak,
                 "vram_delta_gb": memory["gpu_allocated_delta_gb"],
                 "ram_delta_gb": memory["system_rss_delta_gb"],
+                "disk_read_gb": disk_read,
             }
         else:
             # Async and expanding nodes run again once their results are ready
             node["duration"] += entry["duration"]
             if vram_peak is not None:
                 node["vram_peak_gb"] = max(node["vram_peak_gb"] or 0, vram_peak)
-            for key, delta in (("vram_delta_gb", memory["gpu_allocated_delta_gb"]), ("ram_delta_gb", memory["system_rss_delta_gb"])):
+            for key, delta in (("vram_delta_gb", memory["gpu_allocated_delta_gb"]), ("ram_delta_gb", memory["system_rss_delta_gb"]), ("disk_read_gb", disk_read)):
                 if delta is not None:
                     node[key] = (node[key] or 0) + delta
         run["current_node"] = None
@@ -147,38 +194,96 @@ def finish_run(prompt_id, status):
     last_run_id = run["id"]
 
 
-def sample(run, device):
-    t = round(time.time() - run["started_at"], 3)
-    if device is not None:
-        free, total = torch.cuda.mem_get_info(device)
-        vram_used = round((total - free) / GB, 3)
-        vram_allocated = round(torch.cuda.memory_allocated(device) / GB, 3)
-        gpu = torch.cuda.utilization(device) if GPU_UTILIZATION else None
-    else:
-        vram_used = vram_allocated = gpu = None
-    ram = round(process.memory_info().rss / GB, 3)
+def read_gpu(device):
+    # Never ask PyTorch's allocator from this thread. With dynamic VRAM, aimdo calls into Python while holding the
+    # allocator's lock, so waiting for that lock here would deadlock ComfyUI.
+    values = {name: read(device) for name, read in GPU_SENSORS.items()}
+    used = cuda_used_gb(device)
+    values["vram_process"] = round(max(used - VRAM_AT_START, 0), 3)
+    if "vram_used" not in values:
+        values["vram_used"] = values["vram_process"] if os.name == "nt" else round(used, 3)
+    return values
+
+
+def model_file(patcher):
+    """Name of the file a model was loaded from, None when its loader doesn't tell"""
+    init = getattr(patcher, "cached_patcher_init", None)
+    path = init[1][0] if init and init[1] else None
+    if isinstance(path, (list, tuple)) and path:
+        path = path[0]
+    return os.path.splitext(os.path.basename(path))[0] if isinstance(path, str) else None
+
+
+def read_models():
+    """The models ComfyUI manages on the GPU, {id: (file, class name, size, size in VRAM)}"""
+    models = {}
+    for loaded in list(model_management.current_loaded_models):
+        # The prompt thread loads and frees models meanwhile, one that is going away is left out
+        try:
+            patcher = loaded.model
+            # Writable caches are freed while they are in use, reading them from here isn't safe
+            if patcher is None or model_management.is_device_cpu(loaded.device) or getattr(patcher.model, "comfy_writable", False):
+                continue
+            size = patcher.model_size()
+            # Dynamic VRAM loads whole pages, which can add up to more than the model
+            models[id(patcher.model)] = (model_file(patcher), type(patcher.model).__name__, round(size / GB, 3), round(min(patcher.loaded_size(), size) / GB, 3))
+        except Exception:
+            continue
+    return models
+
+
+def record_models(run, models):
+    """Adds one sample to every model of the run, 0 for the ones that aren't loaded. Call before the sample's time is added."""
+    known = {model["id"]: model for model in run["models"]}
+    for model_id, (file, class_name, size, _) in models.items():
+        if model_id not in known or known[model_id]["class_name"] != class_name:
+            known[model_id] = {"id": model_id, "file": file, "class_name": class_name, "size_gb": size, "loaded": [0] * len(run["samples"]["t"])}
+            run["models"].append(known[model_id])
+    for model in run["models"]:
+        current = known[model["id"]] is model and model["id"] in models
+        model["loaded"].append(models[model["id"]][3] if current else 0)
+
+
+def sample(run, device, last):
+    """Adds a sample to the run. last is the previous reading the disk rates are measured from."""
+    now = time.time()
+    values = read_gpu(device) if device is not None else {}
+    models = read_models() if device is not None else {}
+    memory = psutil.virtual_memory()
+    values["ram"] = round(process.memory_info().rss / GB, 3)
+    values["ram_system"] = round((memory.total - memory.available) / GB, 3)
     cpu = psutil.cpu_percent(None)
+    disk = disk_bytes()
 
     with lock:
         samples = run["samples"]
-        if not samples["t"]:
-            cpu = None  # psutil measures between two calls, so the first one has no value yet
-        elif samples["cpu"][0] is None:
-            samples["cpu"][0] = cpu
-        samples["t"].append(t)
-        samples["vram_used"].append(vram_used)
-        samples["vram_allocated"].append(vram_allocated)
-        samples["ram"].append(ram)
-        samples["cpu"].append(cpu)
-        samples["gpu"].append(gpu)
-        return len(samples["t"])
+        count = len(samples["t"])
+        if count:
+            elapsed = now - last["time"]
+            # Two readings right after each other are too close to measure anything
+            if elapsed < 0.05 and count > 1:
+                values.update({name: samples[name][-1] for name in RATES})
+            else:
+                values["cpu"] = cpu
+                if disk:
+                    values["disk_read"], values["disk_write"] = (round((after - before) / MB / max(elapsed, 0.001), 1) for before, after in zip(last["disk"], disk))
+            if count == 1:
+                for name in RATES:
+                    samples[name][0] = values.get(name)
+        record_models(run, models)
+        samples["t"].append(round(now - run["started_at"], 3))
+        for name in SERIES:
+            samples[name].append(values.get(name))
+        last.update(time=now, disk=disk)
+        return count + 1
 
 
 def run_sampler(run, stop, device):
-    count = sample(run, device)
+    last = {}
+    count = sample(run, device, last)
     while not stop.wait(SAMPLE_INTERVAL * (1 + count // SAMPLES_PER_STEP)):
-        count = sample(run, device)
-    sample(run, device)
+        count = sample(run, device, last)
+    sample(run, device, last)
 
 
 def stop_sampler(prompt_id):
