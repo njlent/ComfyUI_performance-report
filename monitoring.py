@@ -292,9 +292,11 @@ async def patched_execute(*args, **kwargs):
 
     return result
 
-def run_status(executor):
+def run_status(executor, result):
     """Final state of a run, read from the status messages ComfyUI collects for its history"""
-    events = [message[0] for message in executor.status_messages]
+    # Since ComfyUI 0.48 execute_async returns the run holding the messages, before that it returned None and they were on the executor
+    run = executor if result is None else result
+    events = [message[0] for message in run.status_messages]
     if "execution_interrupted" in events:
         return "interrupted"
     if "execution_error" in events:
@@ -319,7 +321,7 @@ async def patched_execute_async(self, prompt, prompt_id, *args, **kwargs):
         completed = True
     finally:
         try:
-            dashboard.finish_run(prompt_id, run_status(self) if completed else "error")
+            dashboard.finish_run(prompt_id, run_status(self, result) if completed else "error")
         except Exception as e:
             print(f"[ExecutionTimeReporter] Failed to save the run for the dashboard: {e}")
 
