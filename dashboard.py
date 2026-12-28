@@ -28,6 +28,12 @@ try:
 except ImportError:
     get_progress_state = None
 
+# Comes with the optional nvidia-ml-py package
+try:
+    import pynvml
+except ImportError:
+    pynvml = None
+
 # Newer ComfyUI versions, tells whether models are loaded with dynamic VRAM
 try:
     import comfy.memory_management as memory_management
@@ -41,6 +47,7 @@ except ImportError:
 
 GB = 1024 ** 3
 MB = 1024 ** 2
+SECTOR_SIZE = 32 * MB  # page size of comfy-aimdo
 RUNS_DIR = os.path.join(folder_paths.get_user_directory(), "performance-report", "runs")
 MAX_RUNS = 200
 SAMPLE_INTERVAL = 0.5
@@ -64,17 +71,26 @@ def works(read):
         return False
 
 
+def pcie_rate(device, direction):
+    """GB/s over PCIe, measured by the driver over 20 ms"""
+    pynvml.nvmlInit()
+    handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{torch.cuda.get_device_properties(device).uuid}")
+    return round(pynvml.nvmlDeviceGetPcieThroughput(handle, direction) / MB, 2)  # KB/s
+
+
 # The readings of the GPU as a whole, {name of the sample series: function}
 GPU_SENSORS = {name: read for name, read in {
     "vram_used": lambda device: round(torch.cuda.device_memory_used(device) / GB, 3),
     "gpu": lambda device: torch.cuda.utilization(device),
     "gpu_temp": lambda device: torch.cuda.temperature(device),
     "gpu_power": lambda device: round(torch.cuda.power_draw(device) / 1000, 1),  # mW
+    "pcie_in": lambda device: pcie_rate(device, pynvml.NVML_PCIE_UTIL_RX_BYTES),
+    "pcie_out": lambda device: pcie_rate(device, pynvml.NVML_PCIE_UTIL_TX_BYTES),
 }.items() if CUDA_AVAILABLE and works(lambda: read(torch.cuda.current_device()))}
 DISK_COUNTERS = works(psutil.disk_io_counters)
 # Measured between two samples, so the first sample of a run has no value of its own
 RATES = ("cpu", "disk_read", "disk_write")
-SERIES = ("vram_used", "vram_process", "gpu", "gpu_temp", "gpu_power", "ram", "ram_system") + RATES
+SERIES = ("vram_used", "vram_process", "gpu", "gpu_temp", "gpu_power", "pcie_in", "pcie_out", "ram", "ram_system") + RATES
 
 
 def cuda_used_gb(device):
@@ -214,19 +230,49 @@ def model_file(patcher):
     return os.path.splitext(os.path.basename(path))[0] if isinstance(path, str) else None
 
 
+def read_sectors(patcher):
+    """State of every sector of a model loaded with dynamic VRAM as [state, count, state, count, ...]. 0 is offloaded, 1 is in VRAM, 2 is in VRAM and in use."""
+    vbar = patcher.model.dynamic_vbars.get(patcher.load_device)
+    if vbar is None:
+        return []
+    runs = []
+    # The table is several times larger than the model, only the start of it is used
+    for flags in vbar.get_residency()[:-(-vbar.offset // SECTOR_SIZE)]:
+        state = 2 if flags & 2 else flags & 1
+        if runs and runs[-2] == state:
+            runs[-1] += 1
+        else:
+            runs += [state, 1]
+    return runs
+
+
 def read_models():
-    """The models ComfyUI manages on the GPU, {id: (file, class name, size, size in VRAM)}"""
+    """The models ComfyUI manages on the GPU by id, sizes in GB"""
     models = {}
     for loaded in list(model_management.current_loaded_models):
         # The prompt thread loads and frees models meanwhile, one that is going away is left out
         try:
             patcher = loaded.model
-            # Writable caches are freed while they are in use, reading them from here isn't safe
-            if patcher is None or model_management.is_device_cpu(loaded.device) or getattr(patcher.model, "comfy_writable", False):
+            if patcher is None or model_management.is_device_cpu(loaded.device):
                 continue
+            model = patcher.model
+            # ComfyUI frees the VRAM tables of these while they are in use, reading them from this thread could crash it
+            if getattr(model, "comfy_writable", False) or hasattr(model, "get_dynamic_vram__modules"):
+                continue
+            dynamic = hasattr(patcher, "is_dynamic") and patcher.is_dynamic()
             size = patcher.model_size()
-            # Dynamic VRAM loads whole pages, which can add up to more than the model
-            models[id(patcher.model)] = (model_file(patcher), type(patcher.model).__name__, round(size / GB, 3), round(min(patcher.loaded_size(), size) / GB, 3))
+            # Dynamic VRAM loads whole sectors, which can add up to more than the model
+            in_vram = min(patcher.loaded_size(), size)
+            # Without it, the part that isn't in VRAM stays in RAM. With it, weights are read from disk and copied to RAM as needed.
+            in_ram = min(patcher.loaded_ram_size(), size) if dynamic else size - in_vram
+            models[id(model)] = {
+                "file": model_file(patcher),
+                "class_name": type(model).__name__,
+                "size_gb": round(size / GB, 3),
+                "loaded": round(in_vram / GB, 3),
+                "ram": round(in_ram / GB, 3),
+                "sectors": read_sectors(patcher) if dynamic else [],
+            }
         except Exception:
             continue
     return models
@@ -234,14 +280,20 @@ def read_models():
 
 def record_models(run, models):
     """Adds one sample to every model of the run, 0 for the ones that aren't loaded. Call before the sample's time is added."""
+    index = len(run["samples"]["t"])
     known = {model["id"]: model for model in run["models"]}
-    for model_id, (file, class_name, size, _) in models.items():
-        if model_id not in known or known[model_id]["class_name"] != class_name:
-            known[model_id] = {"id": model_id, "file": file, "class_name": class_name, "size_gb": size, "loaded": [0] * len(run["samples"]["t"])}
+    for model_id, reading in models.items():
+        if model_id not in known or known[model_id]["class_name"] != reading["class_name"]:
+            known[model_id] = {"id": model_id, "file": reading["file"], "class_name": reading["class_name"], "size_gb": reading["size_gb"], "loaded": [0] * index, "ram": [0] * index, "sectors": []}
             run["models"].append(known[model_id])
     for model in run["models"]:
-        current = known[model["id"]] is model and model["id"] in models
-        model["loaded"].append(models[model["id"]][3] if current else 0)
+        reading = models.get(model["id"]) if known[model["id"]] is model else None
+        model["loaded"].append(reading["loaded"] if reading else 0)
+        model["ram"].append(reading["ram"] if reading else 0)
+        # Only the samples where something changed, as [sample index, sectors]
+        sectors = reading["sectors"] if reading else []
+        if sectors != (model["sectors"][-1][1] if model["sectors"] else []):
+            model["sectors"].append([index, sectors])
 
 
 def sample(run, device, last):

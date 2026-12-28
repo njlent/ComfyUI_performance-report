@@ -23,6 +23,7 @@
   --pr-series-read: #9085e9;
   --pr-series-write: #c98500;
   --pr-series-other: #7c7d86;
+  --pr-sector-used: #9dd0ff;
   --pr-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
@@ -43,6 +44,7 @@
   --pr-series-read: #6a5acd;
   --pr-series-write: #9a6b00;
   --pr-series-other: #85868c;
+  --pr-sector-used: #0f4a96;
   --pr-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
 }
 
@@ -162,6 +164,7 @@
 .pr-series-area { opacity: 0.3; }
 .pr-model-track { fill: var(--pr-grid); opacity: 0.5; }
 .pr-model { opacity: 0.45; }
+.pr-model-ram { opacity: 0.75; }
 .pr-model-label { fill: var(--pr-text); font-size: 11px; pointer-events: none; }
 .pr-band { fill: var(--pr-chart-accent); opacity: 0; pointer-events: none; }
 .pr-band.pr-hl { opacity: 0.12; }
@@ -193,6 +196,23 @@
 .pr-toggle:hover { background: var(--pr-surface-hover); }
 .pr-link { padding: 0; border: 0; background: none; cursor: pointer; }
 .pr-dashboard .pr-link { color: var(--pr-text); text-decoration: underline; }
+
+/* Sector maps */
+
+.pr-sector-legend { display: inline-flex; flex-wrap: wrap; gap: 4px 14px; }
+.pr-sector-key { display: inline-block; width: 10px; height: 10px; margin-right: 6px; }
+.pr-sector-offloaded { fill: var(--pr-axis); background: var(--pr-axis); }
+.pr-sector-loaded { fill: var(--pr-chart-accent); background: var(--pr-chart-accent); }
+.pr-sector-used { fill: var(--pr-sector-used); background: var(--pr-sector-used); }
+.pr-sector-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.pr-sector-slider { flex: 1; min-width: 0; margin: 0; accent-color: var(--pr-chart-accent); }
+.pr-sector-time { flex: none; width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.pr-sector-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px 24px; }
+.pr-sector-model { min-width: 0; }
+.pr-sector-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-sector-stats { margin-bottom: 6px; font-size: 12px; color: var(--pr-text-muted); font-variant-numeric: tabular-nums; }
+.pr-sector-bar { height: 10px; background: var(--pr-axis); }
+.pr-sector-bar-fill { height: 100%; background: var(--pr-chart-accent); }
 
 /* Ranked bars */
 

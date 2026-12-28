@@ -20,9 +20,10 @@ Click the gauge icon next to Run, or open the bottom panel and pick the Performa
 The tab shows:
 - the running workflows live, with elapsed time, the current node and its sampler step
 - a timeline of which node ran when. Hover anywhere for the exact values at that moment, drag to zoom in and double-click to zoom out.
-- which models were in VRAM at any time and how much of each one was loaded
+- which models were used at any time, how much of each one was in VRAM and how much had a copy in RAM
+- a map of every model's 32 MB sectors that shows what was in VRAM, in use or offloaded. It follows the timeline, or use its slider.
 - VRAM split into models, the rest of ComfyUI and other programs, and RAM split into ComfyUI and other programs
-- CPU and GPU load, GPU power and temperature, and disk speed. The buttons above the timeline hide the charts you don't need.
+- CPU and GPU load, GPU power and temperature, PCIe traffic and disk speed. PCIe shows what offloading costs, because offloaded weights cross it every time they are used. It is measured for 20 ms per sample, so short peaks can be missed. The buttons above the timeline hide the charts you don't need.
 - average GPU load, energy used by the GPU and data read from disk
 - the slowest nodes and the total time per node type
 - a sortable table of all nodes with start time, duration, memory change, GPU load and disk reads
@@ -103,7 +104,7 @@ Peak GPU Memory Usage (top nodes):
 
 The plugin wraps ComfyUI's `execution.execute` and `PromptExecutor.execute_async` to time each node and each run. While a workflow runs, a background thread samples memory, load, GPU sensors, disk and loaded models every 0.5 seconds. If a ComfyUI update changes the functions it wraps, timing switches off with a message in the console and your workflows keep running.
 
-The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.cuda.max_memory_allocated()`, so they only count what PyTorch holds. The dashboard's VRAM chart shows the whole GPU as `nvidia-smi` reports it. Without `nvidia-ml-py` it falls back to `torch.cuda.mem_get_info()`, which on Windows leaves out other programs. The ComfyUI part is what was added since ComfyUI started. On Linux that includes VRAM other programs take after the start. RAM and disk are read with `psutil`, disk speed and GPU power always cover the whole machine. With `--max-concurrent-workflows`, overlapping runs are recorded separately, but the memory and load lines always cover the whole machine or process, so they include the other running workflows.
+The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.cuda.max_memory_allocated()`, so they only count what PyTorch holds. The dashboard's VRAM chart shows the whole GPU as `nvidia-smi` reports it. Without `nvidia-ml-py` it falls back to `torch.cuda.mem_get_info()`, which on Windows leaves out other programs. The ComfyUI part is what was added since ComfyUI started. On Linux that includes VRAM other programs take after the start. RAM and disk are read with `psutil`, disk speed and GPU power always cover the whole machine. Sectors need ComfyUI's dynamic VRAM, other models show a bar instead. Qwen 3.5 and Muse Glimmer text encoders are counted under "Other ComfyUI", because ComfyUI frees their tables while they run. With `--max-concurrent-workflows`, overlapping runs are recorded separately, but the memory and load lines always cover the whole machine or process, so they include the other running workflows.
 
 Files:
 - `monitoring.py` wraps ComfyUI's execution and writes the text report

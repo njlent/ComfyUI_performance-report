@@ -23,6 +23,8 @@ const state = {
   pointer: null,         // last pointer position over the timeline, kept across live re-renders
   zoom: null,            // { run, from, to } in seconds, the part of a run the timeline shows
   drag: null,            // where a drag over the timeline started, live re-renders wait for its end
+  moment: null,          // { run, index } of the sample the sector maps show, null for the latest one
+  scrubbing: false,      // the slider of the sector maps is held, live re-renders wait for its release
   hidden: new Set(JSON.parse(localStorage.getItem(HIDDEN_CHARTS_KEY) ?? "[]")), // charts turned off in the timeline
 };
 let clipCount = 0;       // keeps the ids of the timeline's clip paths unique
@@ -384,7 +386,7 @@ function renderSidebar() {
 
 function renderMain() {
   // Nothing to lay out while the panel is closed or another tab is in front
-  if (!view || !view.main.clientWidth || state.drag != null) return;
+  if (!view || !view.main.clientWidth || state.drag != null || state.scrubbing) return;
   const css = getComputedStyle(view.root);
   fontFamily = css.fontFamily;
   const light = luminance(css.getPropertyValue("--pr-surface").trim()) > 0.5;
@@ -406,16 +408,22 @@ function renderMain() {
   const previous = state.runs.find((other) => other.workflow_hash === run.workflow_hash && other.status === "success" && other.started_at < run.started_at);
   const { element: timelineElement, chart: timelineChart } = timelineCard(run, width);
 
+  const scrollTop = view.main.scrollTop;
   view.main.replaceChildren(h("div", { class: "pr-run" },
     runHeader(run),
     kpis(run, previous, nodeTime),
     timelineElement,
+    sectorCard(run),
     h("div", { class: "pr-grid-2" },
       card("Slowest nodes", `${plural(run.nodes.length, "node")} ran`, rankedBars(nodeRows(run), nodeTime)),
       card("Time by node type", "Summed over all nodes of a type", rankedBars(typeRows(run), nodeTime))),
     historyCard(run, width),
     card("All nodes", "Click a column to sort", nodeTable(run, nodeTime))));
 
+  // The maps need their width, which is known once they are in the page
+  const lastSample = run.samples.t.length - 1;
+  showSectors(run, state.moment?.run === run.id ? Math.min(state.moment.index, lastSample) : lastSample);
+  view.main.scrollTop = scrollTop;
   if (state.highlight != null) setHighlight(state.highlight);
   if (state.pointer) timelineChart.updatePointer(state.pointer.x, state.pointer.y);
 }
@@ -550,9 +558,19 @@ function modelLabel(model) {
   return model.file ? `${model.file} · ${model.class_name}` : model.class_name;
 }
 
-// Models that were on the GPU during the run, the biggest first
+// Models that were used during the run, the biggest first
 function loadedModels(run) {
-  return (run.models ?? []).filter((model) => maxOf(model.loaded) > 0).sort((a, b) => maxOf(b.loaded) - maxOf(a.loaded));
+  return (run.models ?? []).filter((model) => maxOf(model.loaded) > 0 || maxOf(model.ram ?? []) > 0).sort((a, b) => b.size_gb - a.size_gb).slice(0, MODEL_ROWS);
+}
+
+// The part of a model that isn't in VRAM at a sample, 0 while the model isn't loaded at all
+function offloadedGB(model, index) {
+  return model.loaded[index] > 0 || model.ram?.[index] > 0 ? Math.max(model.size_gb - model.loaded[index], 0) : 0;
+}
+
+// Sectors of a model at a sample as [state, count, state, count, ...], they are only saved when they change
+function sectorsAt(model, index) {
+  return model.sectors?.findLast(([changed]) => changed <= index)?.[1] ?? [];
 }
 
 // The charts below the node lane that this run has data for. Series of a stacked chart are drawn on top of each other.
@@ -591,6 +609,12 @@ function chartsOf(run) {
 
   if (hasData(samples.gpu_power)) charts.push({ key: "power", title: "GPU power", unit: "W", height: 48, fmt: watt, series: [{ label: "GPU power", color: color("gpu"), values: samples.gpu_power }] });
   if (hasData(samples.gpu_temp)) charts.push({ key: "temperature", title: "GPU temperature", unit: "°C", height: 48, fmt: degrees, ticks: [0, 50, 100], series: [{ label: "GPU temperature", color: color("gpu"), values: samples.gpu_temp }] });
+  if (hasData(samples.pcie_in)) {
+    charts.push({ key: "pcie", title: "PCIe", unit: "GB/s", height: 48, fmt: (value) => `${value.toFixed(1)} GB/s`, series: [
+      { label: "To GPU", color: color("gpu"), values: samples.pcie_in },
+      { label: "From GPU", color: color("torch"), values: samples.pcie_out },
+    ] });
+  }
   if (hasData(samples.disk_read)) {
     charts.push({ key: "disk", title: "Disk", unit: "MB/s", height: 48, fmt: fmtRate, series: [
       { label: "Read", color: color("read"), values: samples.disk_read },
@@ -630,8 +654,10 @@ function resetZoom() {
 function timeline(run, width, charts) {
   const live = run.status === "running";
   const samples = run.samples;
-  const models = loadedModels(run).slice(0, MODEL_ROWS);
-  const modelColor = getComputedStyle(view.root).getPropertyValue("--pr-series-gpu").trim();
+  const models = loadedModels(run);
+  const css = getComputedStyle(view.root);
+  const vramColor = css.getPropertyValue("--pr-series-gpu").trim();
+  const ramColor = css.getPropertyValue("--pr-series-cpu").trim();
 
   const duration = Math.max(run.duration, samples.t.at(-1) ?? 0, 0.001);
   const { from, to } = zoomOf(run) ?? { from: 0, to: duration };
@@ -648,7 +674,7 @@ function timeline(run, width, charts) {
     return [[0, values[0]], ...list, ...(live ? [] : [[duration, values[samples.t.length - 1]]])];
   };
 
-  const stripTop = 22, stripHeight = 24, modelHeight = 20;
+  const stripTop = 22, stripHeight = 24, modelHeight = 20, ramHeight = 6;
   const svg = s("svg", { width, role: "img", "aria-label": "Timeline of node execution, loaded models, memory use and load over the run" });
   // Zoomed in, lines and areas run past the edges of the plot
   const clip = `pr-clip-${++clipCount}`;
@@ -674,22 +700,30 @@ function timeline(run, width, charts) {
 
   svg.append(plot);
 
-  // Models lane, a full row means the whole model is in VRAM
+  // Models lane, a full row means the whole model is in VRAM. The strip below it is the copy in RAM.
   if (models.length) {
     y += 28;
-    svg.append(s("text", { class: "pr-section-label", x: 0, y: y + 4 }, "Models in VRAM"));
+    svg.append(s("text", { class: "pr-section-label", x: 0, y: y + 4 }, "Models"));
+    svg.append(legend([{ label: "In VRAM", color: vramColor }, { label: "In RAM", color: ramColor }], end, y));
     y += 12;
     for (const model of models) {
       const base = y + modelHeight;
-      const yModel = (value) => base - Math.min(value / (model.size_gb || 1), 1) * modelHeight;
+      const share = (value) => Math.min(value / (model.size_gb || 1), 1);
+      const area = (values, bottom, height) => {
+        const line = points(values);
+        return bandPath(line.map(([t]) => [t, 0]), line, x, (value) => bottom - share(value) * height);
+      };
       svg.append(s("rect", { class: "pr-model-track", x: left, y, width: plotWidth, height: modelHeight }));
-      const line = points(model.loaded);
-      plot.append(s("path", { class: "pr-model", d: bandPath(line.map(([t]) => [t, 0]), line, x, yModel), fill: modelColor }));
+      plot.append(s("path", { class: "pr-model", d: area(model.loaded, base, modelHeight), fill: vramColor }));
+      if (model.ram) {
+        svg.append(s("rect", { class: "pr-model-track", x: left, y: base + 1, width: plotWidth, height: ramHeight }));
+        plot.append(s("path", { class: "pr-model pr-model-ram", d: area(model.ram, base + 1 + ramHeight, ramHeight), fill: ramColor }));
+      }
       const size = fmtGB(model.size_gb);
       const label = fitText(modelLabel(model), plotWidth - textWidth(size) - 32);
       plot.append(s("text", { class: "pr-model-label", x: left + 6, y: y + modelHeight / 2 + 4 }, label));
       plot.append(s("text", { class: "pr-model-label", x: end - 6, y: y + modelHeight / 2 + 4, "text-anchor": "end" }, size));
-      y = base + 3;
+      y = base + (model.ram ? ramHeight + 5 : 3);
     }
   }
 
@@ -760,6 +794,7 @@ function timeline(run, width, charts) {
     for (const dot of dots) dot.el.setAttribute("visibility", "hidden");
     setHighlight(null);
     hideTooltip();
+    if (run.status === "running") showSectors(run, samples.t.length - 1);
   }
 
   svg.updatePointer = (clientX, clientY) => {
@@ -782,6 +817,7 @@ function timeline(run, width, charts) {
       dot.el.setAttribute("cy", dot.y(dot.position[index]));
       rows.push(tooltipRow(dot.fmt(value), dot.label, dot.color));
     }
+    if (index >= 0) showSectors(run, index);
     const loaded = index >= 0 ? models.filter((model) => model.loaded[index] > 0) : [];
     const node = nodeAt(raw);
     setHighlight(node && node !== run.current_node ? node.id : null);
@@ -836,6 +872,86 @@ function timeline(run, width, charts) {
   });
 
   return svg;
+}
+
+// ---------------------------------------------------------------- sector maps
+
+const SECTOR_STATES = [
+  { cls: "pr-sector-offloaded", label: "Offloaded" },
+  { cls: "pr-sector-loaded", label: "In VRAM" },
+  { cls: "pr-sector-used", label: "In use" },
+];
+const SECTOR_PITCH = 12, SECTOR_CELL = 10;
+
+// One square per 32 MB in the order the model's weights were laid out
+function sectorMap(sectors, width) {
+  const columns = Math.max(Math.floor((width + SECTOR_PITCH - SECTOR_CELL) / SECTOR_PITCH), 1);
+  const paths = SECTOR_STATES.map(() => "");
+  let cell = 0;
+  for (let i = 0; i < sectors.length; i += 2) {
+    for (let n = 0; n < sectors[i + 1]; n++, cell++) {
+      paths[sectors[i]] += `M${(cell % columns) * SECTOR_PITCH},${Math.floor(cell / columns) * SECTOR_PITCH}h${SECTOR_CELL}v${SECTOR_CELL}h-${SECTOR_CELL}z`;
+    }
+  }
+  return s("svg", { width, height: Math.ceil(cell / columns) * SECTOR_PITCH, "aria-hidden": "true" }, SECTOR_STATES.map(({ cls }, i) => paths[i] && s("path", { class: cls, d: paths[i] })));
+}
+
+// Models that ComfyUI loads without dynamic VRAM have no sectors, only the share that fits
+function shareBar(model, index) {
+  return h("div", { class: "pr-sector-bar" }, h("div", { class: "pr-sector-bar-fill", style: { width: `${(model.loaded[index] / (model.size_gb || 1)) * 100}%` } }));
+}
+
+function sectorCard(run) {
+  const last = run.samples.t.length - 1;
+  if (last < 0 || !loadedModels(run).some((model) => model.ram)) return null;
+  const release = () => {
+    state.scrubbing = false;
+    renderMain();
+  };
+  const slider = h("input", { class: "pr-sector-slider", type: "range", min: 0, max: last, "aria-label": "Moment of the run",
+    oninput: (event) => showSectors(run, Number(event.target.value)),
+    onpointerdown: () => { state.scrubbing = true; },
+    onpointerup: release,
+    onpointercancel: release });
+  const time = h("span", { class: "pr-sector-time" });
+  const grid = h("div", { class: "pr-sector-grid" });
+  view.sectors = { slider, time, grid };
+  const element = card("Offloading", h("span", { class: "pr-sector-legend" }, SECTOR_STATES.toReversed().map(({ cls, label }) => h("span", {}, h("span", { class: `pr-sector-key ${cls}` }), label)), "one square is 32 MB"),
+    h("div", { class: "pr-sector-controls" }, slider, time), grid);
+  return element;
+}
+
+// Shows the sectors at a sample of the run, called by the slider and when hovering the timeline
+function showSectors(run, index) {
+  if (!view?.sectors?.grid.isConnected) return;
+  const scrollTop = view.main.scrollTop;
+  const { slider, time, grid } = view.sectors;
+  const last = run.samples.t.length - 1;
+  state.moment = index < last ? { run: run.id, index } : null;
+  slider.value = index;
+  const t = run.samples.t[index];
+  const node = run.nodes.find((other) => t >= other.start && t <= other.start + other.duration);
+  time.textContent = [fmtOffset(t), node?.title].filter(Boolean).join(" · ");
+  const models = loadedModels(run);
+  const cards = models.map((model) => {
+    const offloaded = offloadedGB(model, index);
+    const active = model.loaded[index] > 0 || model.ram?.[index] > 0;
+    return h("div", { class: "pr-sector-model" },
+      h("div", { class: "pr-sector-title", title: modelLabel(model) }, modelLabel(model)),
+      h("div", { class: "pr-sector-stats" }, active
+        ? `${fmtGB(model.loaded[index])} in VRAM · ${fmtGB(offloaded)} offloaded · ${fmtGB(model.ram?.[index])} in RAM`
+        : `${fmtGB(model.size_gb)}, not loaded`),
+      active && !sectorsAt(model, index).length && shareBar(model, index));
+  });
+  grid.replaceChildren(...cards);
+  // The columns only have their width once there are cards in them
+  const width = cards[0].clientWidth;
+  models.forEach((model, i) => {
+    const sectors = sectorsAt(model, index);
+    if (sectors.length) cards[i].append(sectorMap(sectors, width));
+  });
+  // Without the maps the page was shorter for a moment, which moves it when it is scrolled to the end
+  view.main.scrollTop = scrollTop;
 }
 
 // ---------------------------------------------------------------- ranked bars
