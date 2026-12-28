@@ -18,7 +18,7 @@ Restart ComfyUI. The plugin uses `psutil` and `torch`, which ComfyUI already ins
 Click the gauge icon next to Run, or open the bottom panel and pick the Performance tab next to Logs. The plugin records every run, with or without the reporter node.
 
 The tab shows:
-- the running workflow live, with elapsed time, the current node and its sampler step
+- the running workflows live, with elapsed time, the current node and its sampler step
 - a timeline of which node ran when, with VRAM, RAM, CPU and GPU load below it. Hover anywhere for the exact values at that moment.
 - the slowest nodes and the total time per node type
 - a sortable table of all nodes with start time, duration and memory change
@@ -99,7 +99,7 @@ Peak GPU Memory Usage (top nodes):
 
 The plugin wraps ComfyUI's `execution.execute` and `PromptExecutor.execute_async` to time each node and each run. While a workflow runs, a background thread samples memory and CPU every 0.5 seconds. If a ComfyUI update changes the functions it wraps, timing switches off with a message in the console and your workflows keep running.
 
-The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.cuda.max_memory_allocated()`, so they only count what PyTorch holds. The dashboard's "VRAM used" line comes from `torch.cuda.mem_get_info()` and counts everything on the GPU, other programs included. RAM is the resident memory of the ComfyUI process, read with `psutil`.
+The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.cuda.max_memory_allocated()`, so they only count what PyTorch holds. The dashboard's "VRAM used" line comes from `torch.cuda.mem_get_info()` and counts everything on the GPU, other programs included. RAM is the resident memory of the ComfyUI process, read with `psutil`. With `--max-concurrent-workflows`, overlapping runs are recorded separately, but the memory and load lines always cover the whole machine or process, so they include the other running workflows.
 
 Files:
 - `monitoring.py` wraps ComfyUI's execution and writes the text report

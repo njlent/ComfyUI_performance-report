@@ -10,8 +10,9 @@ const HISTORY_RUNS = 30;
 // Kept between mounts so closing and reopening the panel keeps the selection
 const state = {
   runs: [],              // run summaries, newest first
-  live: null,            // the running workflow, or null
-  selected: null,        // "live" or a run id
+  live: [],              // the running workflows, newest first
+  lastRun: null,         // id of the run that finished last, which can have started before runs[0]
+  selected: null,        // run id
   details: new Map(),    // run id -> full run
   sort: { key: "order", dir: 1 },
   highlight: null,       // node id highlighted across the charts and the table
@@ -195,18 +196,22 @@ async function ensureDetails(id) {
 }
 
 function selectedRun() {
-  return state.selected === "live" ? state.live : state.details.get(state.selected) ?? null;
+  return state.live.find((run) => run.id === state.selected) ?? state.details.get(state.selected) ?? null;
+}
+
+function isLive(id) {
+  return state.live.some((run) => run.id === id);
 }
 
 function following() {
-  return state.selected == null || state.selected === "live" || state.selected === state.runs[0]?.id;
+  return state.selected == null || isLive(state.selected) || state.selected === state.lastRun || state.selected === state.runs[0]?.id;
 }
 
 async function select(id) {
   state.selected = id;
   state.pointer = null;
   renderSidebar();
-  if (id && id !== "live" && !state.details.has(id)) {
+  if (id && !isLive(id) && !state.details.has(id)) {
     view.main.classList.add("pr-loading");
     try {
       await ensureDetails(id);
@@ -222,29 +227,31 @@ async function poll() {
   try {
     const wasFollowing = following();
     const previous = state.live;
-    const { run, last_run: lastRun } = await getJSON("/performance-report/live");
-    state.live = run;
+    const { runs, last_run: lastRun } = await getJSON("/performance-report/live");
+    state.live = runs;
 
-    const finished = lastRun != null && lastRun !== state.runs[0]?.id;
+    const finished = lastRun != null && lastRun !== state.lastRun;
     if (finished) {
       await loadRuns();
-      if (wasFollowing) {
-        await ensureDetails(lastRun).catch(() => {});
-        state.selected = lastRun;
-      }
+      state.lastRun = lastRun;
     }
-    const started = run && run.id !== previous?.id;
-    if (started && wasFollowing) state.selected = "live";
-    if (state.selected === "live" && !run) state.selected = state.runs[0]?.id ?? null;
+    const started = runs.find((run) => !previous.some((other) => other.id === run.id));
+    // A run that is still going stays selected when another one starts or finishes next to it
+    if (wasFollowing && !isLive(state.selected)) {
+      if (started) state.selected = started.id;
+      else if (finished) state.selected = lastRun;
+      else if (!state.runs.some((run) => run.id === state.selected)) state.selected = state.runs[0]?.id ?? null;
+      if (state.selected && !isLive(state.selected)) await ensureDetails(state.selected).catch(() => {});
+    }
 
     if (view === current) {
       renderSidebar();
-      if (state.selected === "live" || finished || started) renderMain();
+      if (isLive(state.selected) || finished || started || previous.length) renderMain();
     }
   } catch (error) {
     console.warn("[ExecutionTimeReporter] Dashboard update failed", error);
   }
-  if (view === current) current.timer = setTimeout(poll, state.live ? POLL_LIVE_MS : POLL_IDLE_MS);
+  if (view === current) current.timer = setTimeout(poll, state.live.length ? POLL_LIVE_MS : POLL_IDLE_MS);
 }
 
 // ---------------------------------------------------------------- tooltip and highlight
@@ -307,12 +314,11 @@ function highlightHandlers(id, content) {
 
 function renderSidebar() {
   const items = [];
-  if (state.live) {
-    const run = state.live;
+  if (state.live.length) items.push(h("div", { class: "pr-run-group" }, "Now"));
+  for (const run of state.live) {
     const node = run.current_node;
     const step = node?.progress && node.progress.max > 1 ? ` · ${Math.round(node.progress.value)}/${Math.round(node.progress.max)}` : "";
-    items.push(h("div", { class: "pr-run-group" }, "Now"));
-    items.push(h("button", { class: `pr-run-item${state.selected === "live" ? " pr-selected" : ""}`, onclick: () => select("live") },
+    items.push(h("button", { class: `pr-run-item${state.selected === run.id ? " pr-selected" : ""}`, title: run.label, onclick: () => select(run.id) },
       statusIcon("running"),
       h("div", { class: "pr-run-item-body" },
         h("div", { class: "pr-run-item-row" }, h("span", { class: "pr-run-item-time" }, "Running"), h("span", { class: "pr-run-item-duration" }, fmtDuration(run.duration))),
@@ -822,20 +828,23 @@ export async function mountDashboard(host) {
 
   const current = view;
   try {
+    // Live runs first, so a run that finishes in between is picked up by the next poll
+    const { runs, last_run: lastRun } = await getJSON("/performance-report/live");
+    state.live = runs;
     await loadRuns();
-    state.live = (await getJSON("/performance-report/live")).run;
+    state.lastRun = lastRun;
   } catch (error) {
     console.warn("[ExecutionTimeReporter] Loading the dashboard failed", error);
   }
   if (view !== current) return;
-  if (!state.selected || (state.selected !== "live" && !state.runs.some((run) => run.id === state.selected)) || (state.selected === "live" && !state.live)) {
-    state.selected = state.live ? "live" : state.runs[0]?.id ?? null;
+  if (!isLive(state.selected) && !state.runs.some((run) => run.id === state.selected)) {
+    state.selected = state.live[0]?.id ?? state.runs[0]?.id ?? null;
   }
-  if (state.selected && state.selected !== "live") await ensureDetails(state.selected).catch(() => { state.selected = null; });
+  if (state.selected && !isLive(state.selected)) await ensureDetails(state.selected).catch(() => { state.selected = null; });
   if (view !== current) return;
   renderSidebar();
   renderMain();
-  current.timer = setTimeout(poll, state.live ? POLL_LIVE_MS : POLL_IDLE_MS);
+  current.timer = setTimeout(poll, state.live.length ? POLL_LIVE_MS : POLL_IDLE_MS);
 }
 
 export function unmountDashboard() {

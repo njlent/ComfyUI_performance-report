@@ -227,7 +227,7 @@ async def patched_execute(*args, **kwargs):
     if TORCH_AVAILABLE and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
-    dashboard.node_started(unique_id, class_type, display_title, start_time)
+    dashboard.node_started(prompt_id, unique_id, class_type, display_title, start_time)
 
     # Call the original execute function
     result = await original_execute(*args, **kwargs)
@@ -286,7 +286,7 @@ async def patched_execute(*args, **kwargs):
         "execution_order": execution_order,
         "memory_stats": memory_stats
     }
-    dashboard.node_finished(unique_id, class_type, display_title, execution_timing_data[prompt_id][unique_id])
+    dashboard.node_finished(prompt_id, unique_id, class_type, display_title, execution_timing_data[prompt_id][unique_id])
 
     print(f"[ExecutionTimeReporter] Node {real_node_id} ({class_type}): {duration:.3f}s [Total nodes tracked: {len(execution_timing_data[prompt_id])}]")
 

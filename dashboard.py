@@ -36,9 +36,9 @@ SAMPLES_PER_STEP = 1200
 MODEL_INPUTS = ("ckpt_name", "unet_name")
 
 lock = threading.Lock()
-live_run = None
+live_runs = {}  # {prompt_id: run}, several with ComfyUI's --max-concurrent-workflows
 last_run_id = None  # lets the dashboard notice runs that finished between two of its polls
-sampler = None
+samplers = {}  # {prompt_id: (stop event, thread)}
 history = None  # {run_id: summary}, read from RUNS_DIR on first request
 process = psutil.Process()
 
@@ -66,9 +66,6 @@ def model_label(prompt):
 
 
 def start_run(prompt_id, prompt):
-    global live_run, sampler
-    stop_sampler()
-
     started_at = time.time()
     device = torch.cuda.current_device() if CUDA_AVAILABLE else None
     signature = ",".join(sorted(f"{node_id}:{node.get('class_type')}" for node_id, node in prompt.items()))
@@ -89,34 +86,36 @@ def start_run(prompt_id, prompt):
         "samples": {"t": [], "vram_used": [], "vram_allocated": [], "ram": [], "cpu": [], "gpu": []},
     }
     with lock:
-        live_run = run
+        live_runs[prompt_id] = run
 
     stop = threading.Event()
-    thread = threading.Thread(target=run_sampler, args=(stop, device), name="performance-report-sampler", daemon=True)
+    thread = threading.Thread(target=run_sampler, args=(run, stop, device), name="performance-report-sampler", daemon=True)
     thread.start()
-    sampler = (stop, thread)
+    samplers[prompt_id] = (stop, thread)
 
 
-def node_started(unique_id, class_type, title, start_time):
+def node_started(prompt_id, unique_id, class_type, title, start_time):
     with lock:
-        if live_run is not None:
-            live_run["current_node"] = {"id": unique_id, "class_type": class_type, "title": title, "start": round(start_time - live_run["started_at"], 3)}
+        run = live_runs.get(prompt_id)
+        if run is not None:
+            run["current_node"] = {"id": unique_id, "class_type": class_type, "title": title, "start": round(start_time - run["started_at"], 3)}
 
 
-def node_finished(unique_id, class_type, title, entry):
+def node_finished(prompt_id, unique_id, class_type, title, entry):
     with lock:
-        if live_run is None:
+        run = live_runs.get(prompt_id)
+        if run is None:
             return
         memory = entry["memory_stats"]
         vram_peak = (memory["peak_gpu"] or {}).get("peak_allocated_gb")
-        node = live_run["nodes"].get(unique_id)
+        node = run["nodes"].get(unique_id)
         if node is None:
-            live_run["nodes"][unique_id] = {
+            run["nodes"][unique_id] = {
                 "id": unique_id,
                 "class_type": class_type,
                 "title": title,
-                "order": len(live_run["nodes"]) + 1,
-                "start": round(entry["start_time"] - live_run["started_at"], 3),
+                "order": len(run["nodes"]) + 1,
+                "start": round(entry["start_time"] - run["started_at"], 3),
                 "duration": entry["duration"],
                 "vram_peak_gb": vram_peak,
                 "vram_delta_gb": memory["gpu_allocated_delta_gb"],
@@ -130,15 +129,15 @@ def node_finished(unique_id, class_type, title, entry):
             for key, delta in (("vram_delta_gb", memory["gpu_allocated_delta_gb"]), ("ram_delta_gb", memory["system_rss_delta_gb"])):
                 if delta is not None:
                     node[key] = (node[key] or 0) + delta
-        live_run["current_node"] = None
+        run["current_node"] = None
 
 
 def finish_run(prompt_id, status):
-    global live_run, last_run_id
-    stop_sampler()
+    global last_run_id
+    stop_sampler(prompt_id)
     with lock:
-        run, live_run = live_run, None
-    if run is None or run["prompt_id"] != prompt_id:
+        run = live_runs.pop(prompt_id, None)
+    if run is None:
         return
     run["status"] = status
     run["duration"] = time.time() - run["started_at"]
@@ -148,7 +147,7 @@ def finish_run(prompt_id, status):
     last_run_id = run["id"]
 
 
-def sample(device):
+def sample(run, device):
     if device is not None:
         free, total = torch.cuda.mem_get_info(device)
         vram_used = round((total - free) / GB, 3)
@@ -160,10 +159,8 @@ def sample(device):
     cpu = psutil.cpu_percent(None)
 
     with lock:
-        if live_run is None:
-            return 0
-        samples = live_run["samples"]
-        samples["t"].append(round(time.time() - live_run["started_at"], 2))
+        samples = run["samples"]
+        samples["t"].append(round(time.time() - run["started_at"], 2))
         samples["vram_used"].append(vram_used)
         samples["vram_allocated"].append(vram_allocated)
         samples["ram"].append(ram)
@@ -172,22 +169,20 @@ def sample(device):
         return len(samples["t"])
 
 
-def run_sampler(stop, device):
+def run_sampler(run, stop, device):
     psutil.cpu_percent(None)  # the first call only sets the baseline for the next one
     stop.wait(0.1)
-    count = sample(device)
+    count = sample(run, device)
     while not stop.wait(SAMPLE_INTERVAL * (1 + count // SAMPLES_PER_STEP)):
-        count = sample(device)
-    sample(device)
+        count = sample(run, device)
+    sample(run, device)
 
 
-def stop_sampler():
-    global sampler
-    if sampler is not None:
-        stop, thread = sampler
+def stop_sampler(prompt_id):
+    if prompt_id in samplers:
+        stop, thread = samplers.pop(prompt_id)
         stop.set()
         thread.join(timeout=5)
-        sampler = None
 
 
 def summarize(run):
@@ -264,20 +259,25 @@ def load_run(run_id):
 
 def live_json():
     with lock:
-        if live_run is None:
-            return json.dumps({"run": None, "last_run": last_run_id})
-        run = dict(live_run, nodes=sorted(live_run["nodes"].values(), key=lambda node: node["start"]), duration=time.time() - live_run["started_at"])
-        current = live_run["current_node"]
-        if current is not None:
-            run["current_node"] = dict(current, progress=node_progress(current["id"]))
-        return json.dumps({"run": run, "last_run": last_run_id})
+        runs = []
+        for live_run in live_runs.values():
+            run = dict(live_run, nodes=sorted(live_run["nodes"].values(), key=lambda node: node["start"]), duration=time.time() - live_run["started_at"])
+            current = live_run["current_node"]
+            if current is not None:
+                run["current_node"] = dict(current, progress=node_progress(run["prompt_id"], current["id"]))
+            runs.append(run)
+        runs.sort(key=lambda run: run["started_at"], reverse=True)
+        return json.dumps({"runs": runs, "last_run": last_run_id})
 
 
-def node_progress(unique_id):
+def node_progress(prompt_id, unique_id):
     if get_progress_state is None:
         return None
     try:
-        state = get_progress_state().nodes.get(unique_id)
+        registry = get_progress_state()
+        if registry.prompt_id != prompt_id:
+            return None
+        state = registry.nodes.get(unique_id)
         return {"value": state["value"], "max": state["max"]} if state is not None else None
     except Exception:  # the registry's layout is internal and may change
         return None
