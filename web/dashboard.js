@@ -322,7 +322,7 @@ function renderSidebar() {
       statusIcon("running"),
       h("div", { class: "pr-run-item-body" },
         h("div", { class: "pr-run-item-row" }, h("span", { class: "pr-run-item-time" }, "Running"), h("span", { class: "pr-run-item-duration" }, fmtDuration(run.duration))),
-        h("div", { class: "pr-run-item-meta" }, node ? `${node.title}${step}` : `${plural(run.nodes.length, "node")} done`))));
+        h("div", { class: "pr-run-item-meta" }, [node ? `${node.title}${step}` : `${plural(run.nodes.length, "node")} done`, run.label].filter(Boolean).join(" · ")))));
   }
   let day = null;
   for (const run of state.runs) {
