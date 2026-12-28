@@ -11,7 +11,7 @@ cd ComfyUI/custom_nodes/
 git clone https://github.com/njlent/ComfyUI_performance-report
 ```
 
-Restart ComfyUI. The plugin uses `psutil` and `torch`, which ComfyUI already installs. GPU load in the dashboard also needs `nvidia-ml-py`. On the Windows portable build, install it with `python_embeded\python.exe -m pip install nvidia-ml-py`.
+Restart ComfyUI. The plugin uses `psutil` and `torch`, which ComfyUI already installs. GPU load, temperature and power in the dashboard also need `nvidia-ml-py`, and so does counting the VRAM of other programs on Windows. On the Windows portable build, install it with `python_embeded\python.exe -m pip install nvidia-ml-py`.
 
 ## Performance dashboard
 
@@ -19,12 +19,23 @@ Click the gauge icon next to Run, or open the bottom panel and pick the Performa
 
 The tab shows:
 - the running workflows live, with elapsed time, the current node and its sampler step
-- a timeline of which node ran when, with VRAM, RAM, CPU and GPU load below it. Hover anywhere for the exact values at that moment.
+- a timeline of which node ran when. Hover anywhere for the exact values at that moment, drag to zoom in and double-click to zoom out.
+- which models were used at any time, how much of each one was in VRAM and how much had a copy in RAM
+- a map of every model's 32 MB sectors that shows what was in VRAM, in use or offloaded. It follows the timeline, or use its slider.
+- VRAM split into models, the rest of ComfyUI and other programs, and RAM split into ComfyUI and other programs
+- CPU and GPU load, GPU power and temperature, PCIe traffic and disk speed. PCIe shows what offloading costs, because offloaded weights cross it every time they are used. It is measured for 20 ms per sample, so short peaks can be missed. The buttons above the timeline hide the charts you don't need.
+- average GPU load, energy used by the GPU and data read from disk
 - the slowest nodes and the total time per node type
-- a sortable table of all nodes with start time, duration and memory change
+- a sortable table of all nodes with start time, duration, memory change, GPU load and disk reads
 - earlier runs of the same workflow, so you can see whether a change made it faster
 
 The plugin keeps the last 200 runs in `ComfyUI/user/performance-report/runs/`, so they survive a restart.
+
+## Comfy Agent and other AI assistants
+
+Comfy Agent sees whether a job worked and how much memory is free, but not where a run spent its time and memory. Press "Ask agent" above a finished run to put a summary of it into the agent's message box: the slowest nodes, the models and how far they were offloaded, and what stands out. Nothing is sent until you send the message. Without Comfy Agent the button copies the same text, so you can paste it into any other assistant.
+
+The summary of the last run is also in `ComfyUI/user/performance-report/latest-run.md`, and ComfyUI's log points to it. An agent that can read files on your computer finds it there. It contains node titles and model file names, but no prompts or images.
 
 ## Text report
 
@@ -97,25 +108,26 @@ Peak GPU Memory Usage (top nodes):
 
 ## How it works
 
-The plugin wraps ComfyUI's `execution.execute` and `PromptExecutor.execute_async` to time each node and each run. While a workflow runs, a background thread samples memory and CPU every 0.5 seconds. If a ComfyUI update changes the functions it wraps, timing switches off with a message in the console and your workflows keep running.
+The plugin wraps ComfyUI's `execution.execute` and `PromptExecutor.execute_async` to time each node and each run. While a workflow runs, a background thread samples memory, load, GPU sensors, disk and loaded models every 0.5 seconds. If a ComfyUI update changes the functions it wraps, timing switches off with a message in the console and your workflows keep running.
 
-The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.cuda.max_memory_allocated()`, so they only count what PyTorch holds. The dashboard's "VRAM used" line comes from `torch.cuda.mem_get_info()` and counts everything on the GPU, other programs included. RAM is the resident memory of the ComfyUI process, read with `psutil`. With `--max-concurrent-workflows`, overlapping runs are recorded separately, but the memory and load lines always cover the whole machine or process, so they include the other running workflows.
+The per-node VRAM numbers come from `torch.cuda.memory_allocated()` and `torch.cuda.max_memory_allocated()`, so they only count what PyTorch holds. The dashboard's VRAM chart shows the whole GPU as `nvidia-smi` reports it. Without `nvidia-ml-py` it falls back to `torch.cuda.mem_get_info()`, which on Windows leaves out other programs. The ComfyUI part is what was added since ComfyUI started. On Linux that includes VRAM other programs take after the start. RAM and disk are read with `psutil`, disk speed and GPU power always cover the whole machine. Sectors need ComfyUI's dynamic VRAM, other models show a bar instead. Qwen 3.5 and Muse Glimmer text encoders are counted under "Other ComfyUI", because ComfyUI frees their tables while they run. With `--max-concurrent-workflows`, overlapping runs are recorded separately, but the memory and load lines always cover the whole machine or process, so they include the other running workflows.
 
 Files:
 - `monitoring.py` wraps ComfyUI's execution and writes the text report
 - `dashboard.py` records runs and serves them under `/api/performance-report/`
+- `agent_summary.py` describes a run as text for AI assistants
 - `nodes.py` defines the Execution Time Reporter node
 - `web/` holds the Performance tab and the toolbar button
 
 ## Compatibility
 
-Tested on Windows with an NVIDIA GPU, ComfyUI 0.43 and frontend 1.58. Without CUDA the plugin still tracks time and RAM, just no VRAM. The Performance tab needs a frontend recent enough to support extension tabs in the bottom panel.
+Tested on Windows with an NVIDIA GPU, ComfyUI 0.50 and frontend 1.62. Without CUDA the plugin still tracks time and RAM, just no VRAM. The Performance tab needs a frontend recent enough to support extension tabs in the bottom panel.
 
 ## Troubleshooting
 
 - No report file. The plugin only writes the report when the workflow contains the Execution Time Reporter node and that node ran. It always goes to `ComfyUI/output/reports/`, even when ComfyUI runs with `--output-directory`.
 - No VRAM numbers. PyTorch needs CUDA for those.
-- The dashboard says "GPU load needs the nvidia-ml-py package". Install it as shown under Installation and restart ComfyUI.
+- The dashboard says "GPU load, power and temperature need the nvidia-ml-py package". Install it as shown under Installation and restart ComfyUI.
 - A workflow failed. The report and the dashboard still cover the nodes that ran before the error.
 
 Each node also prints its time to the console, so you can check that tracking works:
